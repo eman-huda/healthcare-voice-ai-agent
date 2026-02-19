@@ -1,0 +1,7 @@
+
+livekit
+livekit-agents
+livekit-plugins-openai
+livekit-plugins-google
+livekit-plugins-silero
+python-dotenv
