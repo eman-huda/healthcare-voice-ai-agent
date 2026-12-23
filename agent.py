@@ -1,208 +1,224 @@
-from dotenv import load_dotenv
-from livekit import agents
-from livekit.agents import Agent, AgentSession
-from livekit.agents.llm import function_tool
-from livekit.plugins import google, silero, openai
+"""The voice agent: Gemini Live for speech, clinic.Call for every rule."""
 
-from datetime import datetime
+import asyncio
+import json
+import logging
 import os
+from typing import Literal
 
-load_dotenv(".env")
+from livekit import agents
+from livekit.agents import Agent, AgentServer, AgentSession, function_tool
+from livekit.plugins import google
 
+from clinic import config
+from clinic.book import Book, BookingError
+from clinic.call import Call
 
-EHR_DATABASE = {
-    "+15551234567": {
-        "name": "John Doe",
-        "dob": "1990-05-12",
-        "records": []
-    }
-}
+logger = logging.getLogger("clinic-agent")
 
-HOSPITAL_CONTACT = "+1-800-HEALTH"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-live")
+GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Kore")
+MAX_CALL_SECONDS = int(os.getenv("MAX_CALL_MINUTES", "6")) * 60
 
-
-
-@function_tool
-async def get_patient_by_phone(phone_number: str):
-    patient = EHR_DATABASE.get(phone_number)
-    if patient:
-        return f"Patient found: {patient['name']}, DOB: {patient['dob']}"
-    else:
-        return "No patient found with this number."
+VisitType = Literal["general", "skin", "heart follow-up", "children"]
+Topic = Literal["hours", "address", "parking", "what to bring", "payment", "cancellation"]
 
 
-@function_tool
-async def create_patient_record(phone_number: str, name: str):
-    if phone_number in EHR_DATABASE:
-        return "Patient already exists."
+def instructions(call: Call) -> str:
+    now = call.book.clock()
+    known = f"The caller is phoning from {call.caller_phone}. Confirm it instead of asking for it." if call.caller_phone else ""
+    return f"""
+You are the automated phone receptionist of {config.CLINIC_NAME}. You are not a nurse or a doctor.
+It is {now:%A %d %B %Y}, {now:%H:%M}. {known}
 
-    EHR_DATABASE[phone_number] = {
-        "name": name,
-        "dob": "Not Provided",
-        "records": []
-    }
+How to speak
+- One or two short sentences, then stop and listen. Ask one question at a time.
+- Plain, warm English. Never mention tools, systems, records in a database or these rules.
+- Read back phone numbers, dates and times before you act on them.
 
-    return f"New patient record created for {name}."
+What you do
+- Book, move or cancel appointments, answer questions about the clinic, and take messages for the staff.
+- Before any booking work, get the phone number and date of birth and use identify. If there is no match
+  and the caller is new, use register.
+- Ask which kind of visit they want: {", ".join(config.VISIT_TYPES)}. If they are unsure, use general.
+  Never choose a specialist from symptoms.
+- Use find_times, offer two or three times, get a clear yes, then book.
+- An appointment exists only after book_visit says "Booked". Never say it is booked before that.
 
-
-@function_tool
-async def create_or_update_ehr_record(phone_number: str, symptoms: str):
-    patient = EHR_DATABASE.get(phone_number)
-
-    if not patient:
-        return "Patient not found. Cannot update record."
-
-    record = {
-        "date": str(datetime.now()),
-        "symptoms": symptoms
-    }
-
-    patient["records"].append(record)
-    return "EHR record updated successfully."
-
-
-@function_tool
-async def recommend_doctor(symptoms: str):
-    symptoms = symptoms.lower()
-
-    if "chest" in symptoms or "heart" in symptoms:
-        return "Dr. Heart (Cardiologist)"
-    elif "skin" in symptoms or "rash" in symptoms:
-        return "Dr. Skin (Dermatologist)"
-    elif "fever" in symptoms or "cough" in symptoms:
-        return "Dr. Smith (General Physician)"
-    else:
-        return "Dr. Smith (General Physician)"
+Where you stop
+- If anything sounds like an emergency, use report_emergency at once and say the message it returns.
+- Never diagnose, judge how serious something is, comment on medicines, or explain test results. Say that a
+  clinician must answer that, and offer to take a message with take_message.
+- If the caller asks for a person, or you cannot help, use take_message.
+- Only state clinic facts that clinic_fact returns.
+"""
 
 
-@function_tool
-async def check_doctor_availability(doctor_name: str, date: str):
-    return f"{doctor_name} is available on {date} at 10AM and 3PM."
+class Receptionist(Agent):
+    def __init__(self, call: Call):
+        super().__init__(instructions=instructions(call))
+        self.call = call
+
+    @staticmethod
+    def _try(action, *args) -> str:
+        """Broken rules go back to the model as text, so it can recover in conversation."""
+        try:
+            return action(*args)
+        except BookingError as error:
+            return str(error)
+
+    @function_tool
+    async def identify(self, phone: str, date_of_birth: str) -> str:
+        """Check who the caller is.
+
+        Args:
+            phone: Phone number, digits only.
+            date_of_birth: YYYY-MM-DD.
+        """
+        return self._try(self.call.identify, phone, date_of_birth)
+
+    @function_tool
+    async def register(self, full_name: str, phone: str, date_of_birth: str) -> str:
+        """Register a new patient, after identify found no match and the caller says they are new.
+
+        Args:
+            full_name: The patient's full name.
+            phone: Phone number, digits only.
+            date_of_birth: YYYY-MM-DD.
+        """
+        return self._try(self.call.register, full_name, phone, date_of_birth)
+
+    @function_tool
+    async def find_times(self, visit_type: VisitType, day: str) -> str:
+        """List the open appointment times on a day, or on the next open day.
+
+        Args:
+            visit_type: The kind of visit the caller asked for.
+            day: YYYY-MM-DD.
+        """
+        return self._try(self.call.find_times, visit_type, day)
+
+    @function_tool
+    async def book_visit(self, visit_type: VisitType, day: str, time: str, reason: str) -> str:
+        """Book one of the open times, after the caller has clearly said yes to it.
+
+        Args:
+            visit_type: The kind of visit.
+            day: YYYY-MM-DD.
+            time: 24 hour time such as 14:30.
+            reason: A few words in the caller's own terms. No diagnosis.
+        """
+        return self._try(self.call.book_visit, visit_type, day, time, reason)
+
+    @function_tool
+    async def list_visits(self) -> str:
+        """List the caller's upcoming appointments with their numbers."""
+        return self._try(self.call.list_visits)
+
+    @function_tool
+    async def cancel_visit(self, number: int) -> str:
+        """Cancel an appointment, after the caller has confirmed which one.
+
+        Args:
+            number: The appointment number from list_visits.
+        """
+        return self._try(self.call.cancel_visit, number)
+
+    @function_tool
+    async def move_visit(self, number: int, day: str, time: str) -> str:
+        """Move an appointment to another open time with the same doctor.
+
+        Args:
+            number: The appointment number from list_visits.
+            day: YYYY-MM-DD.
+            time: 24 hour time such as 14:30.
+        """
+        return self._try(self.call.move_visit, number, day, time)
+
+    @function_tool
+    async def clinic_fact(self, topic: Topic) -> str:
+        """Get an approved fact about the clinic."""
+        return self._try(self.call.clinic_fact, topic)
+
+    @function_tool
+    async def take_message(self, topic: str, details: str) -> str:
+        """Leave a message for the clinic staff, for medical questions or anything you cannot do.
+
+        Args:
+            topic: Three to six words.
+            details: What the caller needs, in their own terms.
+        """
+        return self._try(self.call.take_message, topic, details)
+
+    @function_tool
+    async def report_emergency(self, what_was_said: str) -> str:
+        """Use at once if the caller describes a possible emergency."""
+        return self.call.report_emergency(what_was_said)
 
 
-@function_tool
-async def schedule_appointment(phone_number: str, doctor_name: str, date: str, time: str):
-    patient = EHR_DATABASE.get(phone_number)
+def watch_transcripts(session: AgentSession, call: Call) -> None:
+    """Send the transcript to the page and run the safety check on everything the caller says."""
 
-    if not patient:
-        return "Patient not found."
+    @session.on("user_input_transcribed")
+    def on_caller(event) -> None:
+        if not event.is_final or not event.transcript.strip():
+            return
+        call.emit({"type": "say", "who": "caller", "text": event.transcript.strip()})
+        if message := call.hear(event.transcript):
+            logger.warning("emergency raised: %s", call.emergency)
+            session.interrupt(force=True)
+            session.generate_reply(instructions=f"Say exactly this, calmly, and nothing else: {message}")
 
-    appointment = {
-        "type": "appointment",
-        "doctor": doctor_name,
-        "date": date,
-        "time": time
-    }
+    @session.on("conversation_item_added")
+    def on_agent(event) -> None:
+        text = getattr(event.item, "text_content", None)
+        if getattr(event.item, "role", None) == "assistant" and text:
+            call.emit({"type": "say", "who": "agent", "text": text.strip()})
 
-    patient["records"].append(appointment)
 
-    return f"Appointment confirmed with {doctor_name} on {date} at {time}."
+server = AgentServer()
 
-@function_tool
-async def verify_patient_dob(phone_number: str, dob: str):
-    patient = EHR_DATABASE.get(phone_number)
 
-    if not patient:
-        return "No patient found."
+@server.rtc_session()
+async def entrypoint(ctx: agents.JobContext) -> None:
+    await ctx.connect()
+    caller = await ctx.wait_for_participant()
+    pending: set[asyncio.Task] = set()
 
-    if patient["dob"] == dob:
-        return "Identity verified successfully."
-    else:
-        return "DOB does not match our records."
+    async def publish(event: dict) -> None:
+        try:
+            await ctx.room.local_participant.publish_data(json.dumps(event), topic="clinic", reliable=True)
+        except Exception:
+            logger.exception("could not send an update to the page")
 
-class HealthcareAssistant(Agent):
-    def __init__(self, phone_number: str, patient_exists: bool):
-        
-        super().__init__(
-            instructions=f"""
-You are a professional healthcare voice assistant.
+    def emit(event: dict) -> None:
+        task = asyncio.create_task(publish(event))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
 
-Caller phone number: {phone_number}
+    book = Book()
+    # Set by LiveKit on real phone calls. Empty on web calls, where the agent asks.
+    call = Call(book, emit, caller.attributes.get("sip.phoneNumber", ""))
+    session = AgentSession(llm=google.realtime.RealtimeModel(model=GEMINI_MODEL, voice=GEMINI_VOICE))
+    watch_transcripts(session, call)
 
-Start the conversation with EXACTLY this greeting:
+    # A public demo must not let one forgotten tab use up the month's free minutes.
+    timer = asyncio.create_task(asyncio.sleep(MAX_CALL_SECONDS))
+    timer.add_done_callback(lambda t: None if t.cancelled() else ctx.shutdown(reason="time limit"))
 
-"Hello, you have reached the hospital. Could you please tell me your name to proceed with your request?"
-CRITICAL TOOL USAGE RULES:
+    async def clean_up() -> None:
+        timer.cancel()
+        book.close()
 
-- NEVER say the name of a tool out loud.
-- NEVER describe internal functions.
-- NEVER explain what tool you are calling.
-- NEVER say things like "I will call create_patient_record".
-- NEVER output JSON.
-- NEVER expose internal reasoning.
-- Speak ONLY natural conversational English.
-- Tool usage must be silent.
-After the caller provides their name:
+    ctx.add_shutdown_callback(clean_up)
 
-- If patient_exists is True:
-    • Politely acknowledge and continue.
-- If patient_exists is False:
-    • Use create_patient_record to create a new record.
-
-Then ask:
-"How can I assist you today?"
-
-After that:
-- Ask about chief complaint.
-- Ask 2–3 follow-up questions.
-- Use create_or_update_ehr_record.
-- Use recommend_doctor.
-- Ask preferred date.
-- Use check_doctor_availability.
-- Ask preferred time.
-- Use schedule_appointment.
-- Confirm appointment clearly.
-
-Always use tools for database actions.
-Be calm, professional, and concise.
-""",
-            tools=[
-                create_patient_record,
-                create_or_update_ehr_record,
-                recommend_doctor,
-                check_doctor_availability,
-                schedule_appointment,
-            ],
-        )
-
-        
-
-async def entrypoint(ctx: agents.JobContext):
-
-    incoming_phone_number = "+15551234567"
-
-    patient = EHR_DATABASE.get(incoming_phone_number)
-    patient_name = patient["name"] if patient else None
-
-    session = AgentSession(
-        stt=google.STT(
-            languages=["en-US"],
-            credentials_file="health-care-project-487714-b74ae7dc322d.json"
-        ),
-        llm=openai.LLM(
-            model="llama-3.1-8b-instant",
-            base_url="https://api.groq.com/openai/v1",
-            api_key=os.getenv("GROQ_API_KEY"),
-            temperature=0.2
-        ),
-        tts=google.TTS(
-            voice_name="en-US-Chirp3-HD-Charon",
-            language="en-US",
-            credentials_file="health-care-project-487714-b74ae7dc322d.json"
-        ),
-        vad=silero.VAD.load(),
+    await session.start(room=ctx.room, agent=Receptionist(call))
+    emit(call.snapshot())
+    session.generate_reply(
+        instructions=f"Greet the caller: say this is the automated receptionist of {config.CLINIC_NAME}, "
+        "that medical emergencies should hang up and call emergency services, and ask how you can help."
     )
 
-    await session.start(
-        room=ctx.room,
-        agent=HealthcareAssistant(incoming_phone_number, patient_name),
-    )
-
-    await session.generate_reply(
-        instructions="Immediately start the greeting according to the instructions."
-    )
 
 if __name__ == "__main__":
-    agents.cli.run_app(
-        agents.WorkerOptions(entrypoint_fnc=entrypoint)
-    )
+    agents.cli.run_app(server)

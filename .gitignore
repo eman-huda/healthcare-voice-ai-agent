@@ -227,3 +227,10 @@ Thumbs.db
 # Docker
 # ===============================
 docker-compose.override.yml
+
+# Clinic data
+*.db
+*.db-journal
+
+# Keep the settings template
+!.env.example

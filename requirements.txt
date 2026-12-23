@@ -1,7 +1,7 @@
-
-livekit
-livekit-agents
-livekit-plugins-openai
-livekit-plugins-google
-livekit-plugins-silero
-python-dotenv
+livekit-agents~=1.9.7
+livekit-plugins-google~=1.9.7
+livekit-api~=2.1
+python-dotenv>=1.0
+fastapi>=0.115
+uvicorn>=0.30
+tzdata

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI clinic receptionist</title>
+<meta name="description" content="A voice receptionist that books clinic appointments and hands medical questions to people.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <p class="clinic" id="clinic">Clinic</p>
+  <h1>The receptionist that knows when to stop</h1>
+  <p class="intro">It books, moves and cancels appointments by voice. Medical questions go to a person, and emergencies end the booking at once.</p>
+</header>
+
+<main>
+  <section class="phone" aria-label="Call">
+    <div class="controls">
+      <button id="talk" class="talk" type="button">Talk to the receptionist</button>
+      <p id="status" class="status" role="status"></p>
+    </div>
+    <div class="samples">
+      <h2>Or play a sample call</h2>
+      <ul id="samples"></ul>
+      <p class="small">The words in the samples are scripted. The bookings and safety checks are real code.</p>
+    </div>
+    <div id="alarm" class="alarm" role="alert" hidden></div>
+    <ol id="transcript" class="transcript" aria-live="polite" aria-label="Transcript"></ol>
+  </section>
+
+  <section class="desk" aria-label="Appointment book">
+    <div class="page">
+      <div class="page-head">
+        <button id="prev" type="button" aria-label="Previous day">&lsaquo;</button>
+        <h2 id="day">Appointments</h2>
+        <button id="next" type="button" aria-label="Next day">&rsaquo;</button>
+      </div>
+      <div class="scroll" tabindex="0" aria-label="Times and doctors">
+        <table id="book"></table>
+      </div>
+    </div>
+    <div class="notes">
+      <h2>For the clinic staff</h2>
+      <ul id="notes"><li class="empty">Messages and urgent calls appear here.</li></ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>Demonstration only, with a fictional clinic and patients. Do not give real medical or personal details. This is not a medical service.</p>
+</footer>
+<script src="/static/vendor/livekit-client.umd.js" defer></script>
+<script src="/static/app.js" defer></script>
+</body>
+</html>
