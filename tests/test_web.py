@@ -32,7 +32,7 @@ def test_call_token_and_limit(monkeypatch):
 
 @pytest.mark.parametrize(
     "sample, expected, never",
-    [("new", "booked", "emergency"), ("move", "moved", "emergency"), ("medicine", "note", "booked"), ("emergency", "emergency", "booked")],
+    [("new", "requested", "emergency"), ("move", "moved", "emergency"), ("medicine", "note", "requested"), ("emergency", "emergency", "requested")],
 )
 def test_samples_end_as_promised(sample, expected, never):
     kinds = [e["type"] for e in client.get(f"/api/samples/{sample}").json()]

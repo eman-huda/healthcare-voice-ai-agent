@@ -18,6 +18,12 @@ SLOT_MINUTES = 30
 BOOKING_WINDOW_DAYS = 60
 MAX_IDENTITY_ATTEMPTS = 3
 
+# Staff answer every booking request within this many opening minutes. After that the backup is told.
+RESPONSE_MINUTES = int(os.getenv("RESPONSE_MINUTES", "60"))
+BACKUP_OWNER = os.getenv("BACKUP_OWNER", "Practice manager")
+# Optional. Receives {"text": ...} as JSON. Messages never contain a patient's name or reason.
+STAFF_WEBHOOK_URL = os.getenv("STAFF_WEBHOOK_URL", "")
+
 # weekday (Monday is 0) -> opening blocks
 OPENING_HOURS: dict[int, list[tuple[str, str]]] = {
     **{day: [("09:00", "13:00"), ("14:00", "17:00")] for day in range(5)},
@@ -31,14 +37,15 @@ class Doctor:
     name: str
     visit_type: str
     days: tuple[int, ...]
+    owner: str  # the person who must confirm or decline requests for this doctor
 
 
-# Fictional doctors. The caller picks a visit type; the agent never picks one from symptoms.
+# Fictional doctors and staff. The caller picks a visit type; the agent never picks one from symptoms.
 DOCTORS = (
-    Doctor("malik", "Dr Sana Malik", "general", (0, 1, 2, 3, 4, 5)),
-    Doctor("farooq", "Dr Omar Farooq", "skin", (0, 2, 4)),
-    Doctor("haddad", "Dr Leila Haddad", "heart follow-up", (1, 3)),
-    Doctor("reyes", "Dr Daniel Reyes", "children", (0, 1, 2, 3, 4)),
+    Doctor("malik", "Dr Sana Malik", "general", (0, 1, 2, 3, 4, 5), "Nadia"),
+    Doctor("farooq", "Dr Omar Farooq", "skin", (0, 2, 4), "Nadia"),
+    Doctor("haddad", "Dr Leila Haddad", "heart follow-up", (1, 3), "Bilal"),
+    Doctor("reyes", "Dr Daniel Reyes", "children", (0, 1, 2, 3, 4), "Bilal"),
 )
 VISIT_TYPES = tuple(d.visit_type for d in DOCTORS)
 

@@ -13,14 +13,17 @@ CREATE TABLE IF NOT EXISTS patients (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL, dob TEXT NOT NULL,
     UNIQUE (phone, dob)
 );
+-- received: the agent took the request. confirmed or declined: a named person decided.
 CREATE TABLE IF NOT EXISTS appointments (
     id INTEGER PRIMARY KEY, doctor_id TEXT NOT NULL, starts_at TEXT NOT NULL,
     patient_id INTEGER REFERENCES patients(id), reason TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'booked' CHECK (status IN ('booked', 'cancelled'))
+    status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received', 'confirmed', 'declined', 'cancelled')),
+    owner TEXT NOT NULL DEFAULT '', respond_by TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '', escalated INTEGER NOT NULL DEFAULT 0
 );
 -- The database itself refuses a double booking, even if two calls book at the same moment.
-CREATE UNIQUE INDEX IF NOT EXISTS one_booking_per_slot
-    ON appointments (doctor_id, starts_at) WHERE status = 'booked';
+CREATE UNIQUE INDEX IF NOT EXISTS one_request_per_slot
+    ON appointments (doctor_id, starts_at) WHERE status IN ('received', 'confirmed');
 CREATE TABLE IF NOT EXISTS staff_notes (
     id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, urgent INTEGER NOT NULL,
     topic TEXT NOT NULL, details TEXT NOT NULL, phone TEXT NOT NULL DEFAULT ''
@@ -72,12 +75,33 @@ class Book:
         self.clock = clock
         self.db = sqlite3.connect(path or config.DB_PATH, timeout=10)
         self.db.row_factory = sqlite3.Row
+        self._upgrade()
         self.db.executescript(_SCHEMA)
         if seed and not self.db.execute("SELECT 1 FROM patients LIMIT 1").fetchone():
             self._seed()
 
     def close(self) -> None:
         self.db.close()
+
+    def _upgrade(self) -> None:
+        """Databases made before staff confirmation called every appointment 'booked'."""
+        columns = [r["name"] for r in self.db.execute("PRAGMA table_info(appointments)")]
+        if not columns or "owner" in columns:
+            return
+        self.db.executescript("DROP INDEX IF EXISTS one_booking_per_slot; ALTER TABLE appointments RENAME TO old_appointments;")
+        self.db.executescript(_SCHEMA)
+        with self.db:
+            for row in self.db.execute("SELECT * FROM old_appointments").fetchall():
+                # Nobody confirmed these, so patients' bookings go back to a person.
+                status = row["status"] if row["status"] == "cancelled" else "received" if row["patient_id"] else "confirmed"
+                starts_at = datetime.fromisoformat(row["starts_at"])
+                self.db.execute(
+                    "INSERT INTO appointments (id, doctor_id, starts_at, patient_id, reason, status, owner, respond_by) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (row["id"], row["doctor_id"], row["starts_at"], row["patient_id"], row["reason"], status,
+                     doctor_by_id(row["doctor_id"]).owner, self._respond_by(starts_at)),
+                )
+            self.db.execute("DROP TABLE old_appointments")
 
     # ---------- slots ----------
 
@@ -96,7 +120,7 @@ class Book:
 
     def taken(self, doctor: Doctor, day: date) -> set[datetime]:
         rows = self.db.execute(
-            "SELECT starts_at FROM appointments WHERE doctor_id = ? AND status = 'booked' AND starts_at LIKE ?",
+            "SELECT starts_at FROM appointments WHERE doctor_id = ? AND status IN ('received', 'confirmed') AND starts_at LIKE ?",
             (doctor.id, f"{day.isoformat()}T%"),
         )
         return {datetime.fromisoformat(r["starts_at"]) for r in rows}
@@ -145,20 +169,45 @@ class Book:
         if starts_at not in self.open_slots(doctor, starts_at.date()):
             raise BookingError("That time is not open. Offer one of the open times instead.")
 
-    def book(self, patient_id: int, doctor: Doctor, starts_at: datetime, reason: str = "") -> int:
+    def _respond_by(self, starts_at: datetime) -> str:
+        """When staff must have answered. Only opening hours count, and never later than the visit."""
+        at, left = self.clock(), timedelta(minutes=config.RESPONSE_MINUTES)
+        for offset in range(config.BOOKING_WINDOW_DAYS):
+            day = at.date() + timedelta(days=offset)
+            for opens, closes in config.OPENING_HOURS.get(day.weekday(), []):
+                start = max(at, datetime.combine(day, time.fromisoformat(opens)))
+                room = datetime.combine(day, time.fromisoformat(closes)) - start
+                if room >= left:
+                    return min(start + left, starts_at).isoformat()
+                left -= max(room, timedelta())
+        return starts_at.isoformat()
+
+    def request(self, patient_id: int, doctor: Doctor, starts_at: datetime, reason: str = "") -> int:
+        """Hold the time and give the request an owner. It is not an appointment until staff confirm it."""
         self._check_open(doctor, starts_at)
         try:
             with self.db:
                 return self.db.execute(
-                    "INSERT INTO appointments (doctor_id, starts_at, patient_id, reason) VALUES (?, ?, ?, ?)",
-                    (doctor.id, starts_at.isoformat(), patient_id, reason.strip()),
+                    "INSERT INTO appointments (doctor_id, starts_at, patient_id, reason, owner, respond_by) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (doctor.id, starts_at.isoformat(), patient_id, reason.strip(), doctor.owner, self._respond_by(starts_at)),
                 ).lastrowid
         except sqlite3.IntegrityError:
             raise BookingError("Someone else has just taken that time. Offer another.") from None
 
-    def upcoming(self, patient_id: int) -> list[sqlite3.Row]:
+    def get(self, appointment_id: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+
+    def declined(self, patient_id: int) -> list[sqlite3.Row]:
         return self.db.execute(
-            "SELECT * FROM appointments WHERE patient_id = ? AND status = 'booked' AND starts_at > ? ORDER BY starts_at",
+            "SELECT * FROM appointments WHERE patient_id = ? AND status = 'declined' AND starts_at > ? ORDER BY starts_at",
+            (patient_id, self.clock().isoformat()),
+        ).fetchall()
+
+    def upcoming(self, patient_id: int) -> list[sqlite3.Row]:
+        """Requests and confirmed appointments that still hold a time."""
+        return self.db.execute(
+            "SELECT * FROM appointments WHERE patient_id = ? AND status IN ('received', 'confirmed') AND starts_at > ? ORDER BY starts_at",
             (patient_id, self.clock().isoformat()),
         ).fetchall()
 
@@ -175,19 +224,49 @@ class Book:
         return row
 
     def move(self, patient_id: int, appointment_id: int, starts_at: datetime) -> sqlite3.Row:
-        """Move in one step, so a failed move never loses the original booking."""
+        """Move in one step, so a failed move never loses the original time. Staff must confirm the new one."""
         row = self._owned(patient_id, appointment_id)
         self._check_open(doctor_by_id(row["doctor_id"]), starts_at)
         try:
             with self.db:
                 self.db.execute(
-                    "UPDATE appointments SET starts_at = ? WHERE id = ?", (starts_at.isoformat(), appointment_id)
+                    "UPDATE appointments SET starts_at = ?, status = 'received', respond_by = ?, decided_by = '', escalated = 0 "
+                    "WHERE id = ?",
+                    (starts_at.isoformat(), self._respond_by(starts_at), appointment_id),
                 )
         except sqlite3.IntegrityError:
             raise BookingError("Someone else has just taken that time. Offer another.") from None
         return row
 
     # ---------- staff ----------
+
+    def waiting(self) -> list[sqlite3.Row]:
+        """Requests that nobody has answered, the most urgent first."""
+        return self.db.execute(
+            "SELECT a.*, p.name, p.phone FROM appointments a JOIN patients p ON p.id = a.patient_id "
+            "WHERE a.status = 'received' ORDER BY a.respond_by, a.id"
+        ).fetchall()
+
+    def decide(self, appointment_id: int, confirm: bool, staff_name: str) -> sqlite3.Row:
+        if not staff_name.strip():
+            raise BookingError("Say who is deciding.")
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE appointments SET status = ?, decided_by = ? WHERE id = ? AND status = 'received'",
+                ("confirmed" if confirm else "declined", staff_name.strip(), appointment_id),
+            ).rowcount
+        if not changed:
+            raise BookingError("There is no waiting request with that number.")
+        return self.get(appointment_id)
+
+    def overdue(self) -> list[sqlite3.Row]:
+        """Late requests that the backup person has not been told about."""
+        now = self.clock().isoformat()
+        return [r for r in self.waiting() if r["respond_by"] <= now and not r["escalated"]]
+
+    def mark_escalated(self, appointment_id: int) -> None:
+        with self.db:
+            self.db.execute("UPDATE appointments SET escalated = 1, owner = ? WHERE id = ?", (config.BACKUP_OWNER, appointment_id))
 
     def add_note(self, topic: str, details: str, phone: str = "", urgent: bool = False) -> None:
         with self.db:
@@ -210,9 +289,10 @@ class Book:
                     for slot in self.day_slots(doctor, day):
                         if rng.random() < 0.4:
                             self.db.execute(
-                                "INSERT INTO appointments (doctor_id, starts_at) VALUES (?, ?)",
+                                "INSERT INTO appointments (doctor_id, starts_at, status) VALUES (?, ?, 'confirmed')",
                                 (doctor.id, slot.isoformat()),
                             )
         doctor = DOCTORS[0]
         day = self.next_open_day(doctor, today + timedelta(days=1))
-        self.book(patient["id"], doctor, self.open_slots(doctor, day)[0], "Check-up")
+        number = self.request(patient["id"], doctor, self.open_slots(doctor, day)[0], "Check-up")
+        self.decide(number, True, doctor.owner)
