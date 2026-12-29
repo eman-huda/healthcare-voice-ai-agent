@@ -1,8 +1,8 @@
 """One phone call: who the caller is, what they may do, and what the web page sees.
 
 Every method returns a short sentence for the agent to act on. Rules are enforced here, so the
-model cannot skip them: no booking without identity, and nothing but the emergency message
-after a red flag.
+model cannot skip them: no request without identity, no "booked" before a person confirms, and
+nothing but the emergency message after a red flag.
 """
 
 from collections.abc import Callable
@@ -23,6 +23,27 @@ def say_time(at: datetime) -> str:
     return f"{at:%I:%M %p}".lstrip("0").replace(":00", "").lower()
 
 
+def say_deadline(row) -> str:
+    at = datetime.fromisoformat(row["respond_by"])
+    return f"{say_time(at)} on {say_date(at)}"
+
+
+def owner_message(what: str, row) -> str:
+    """What staff are sent. No name, phone number or reason, because it may leave the clinic's systems."""
+    at = datetime.fromisoformat(row["starts_at"])
+    return (
+        f"{what} {row['id']} for {row['owner']}: {doctor_by_id(row['doctor_id']).name}, "
+        f"{say_date(at)} at {say_time(at)}. Answer by {say_deadline(row)}."
+    )
+
+
+# Goes back to the model with every request.
+NOT_YET = (
+    "It is NOT confirmed. Tell the caller the clinic has received the request and a person must confirm it. "
+    "Never say it is booked, and do not promise when they will hear back."
+)
+
+
 def emergency_message(flag: str) -> str:
     if flag == "risk of self harm":
         return (
@@ -36,8 +57,9 @@ def emergency_message(flag: str) -> str:
 
 
 class Call:
-    def __init__(self, book: Book, emit: Emit | None = None, caller_phone: str = ""):
+    def __init__(self, book: Book, emit: Emit | None = None, caller_phone: str = "", notify: Callable[[str], None] | None = None):
         self.book = book
+        self.notify = notify or (lambda text: None)
         self.emit = emit or (lambda event: None)
         self.caller_phone = caller_phone
         self.patient = None
@@ -118,19 +140,20 @@ class Call:
             "Offer two or three of these, not the whole list."
         )
 
-    def book_visit(self, visit_type: str, day: str, at: str, reason: str) -> str:
+    def request_visit(self, visit_type: str, day: str, at: str, reason: str) -> str:
         self._guard(needs_patient=True)
         if flag := find_red_flag(reason):
             return f"Say this now: {self.raise_emergency(flag, reason)}"
         doctor = doctor_for(visit_type)
         starts_at = datetime.combine(parse_date(day), parse_time(at))
-        number = self.book.book(self.patient["id"], doctor, starts_at, reason)
-        self._emit_booking("booked", number, doctor.id, starts_at)
-        return f"Booked. Number {number}: {doctor.name}, {say_date(starts_at)} at {say_time(starts_at)}."
+        number = self.book.request(self.patient["id"], doctor, starts_at, reason)
+        self._tell_owner("New request", number)
+        self._emit_booking("requested", number, doctor.id, starts_at)
+        return f"Request received. Number {number}: {doctor.name}, {say_date(starts_at)} at {say_time(starts_at)}. {NOT_YET}"
 
     def list_visits(self) -> str:
         self._guard(needs_patient=True)
-        rows = self.book.upcoming(self.patient["id"])
+        rows = [*self.book.upcoming(self.patient["id"]), *self.book.declined(self.patient["id"])]
         if not rows:
             return "This caller has no upcoming appointments."
         return " ".join(self._describe(r) for r in rows)
@@ -139,15 +162,19 @@ class Call:
         self._guard(needs_patient=True)
         row = self.book.cancel(self.patient["id"], number)
         self._emit_booking("cancelled", number, row["doctor_id"], datetime.fromisoformat(row["starts_at"]))
-        return f"Cancelled. {self._describe(row)}"
+        return f"Cancelled. {self._describe(self.book.get(number))}"
 
     def move_visit(self, number: int, day: str, at: str) -> str:
         self._guard(needs_patient=True)
         starts_at = datetime.combine(parse_date(day), parse_time(at))
         row = self.book.move(self.patient["id"], number, starts_at)
         self._emit_booking("cancelled", number, row["doctor_id"], datetime.fromisoformat(row["starts_at"]), quiet=True)
+        self._tell_owner("Request to move", number)
         self._emit_booking("moved", number, row["doctor_id"], starts_at)
-        return f"Moved. Number {number} is now {say_date(starts_at)} at {say_time(starts_at)}."
+        return (
+            f"Request to move received. Number {number}: {say_date(starts_at)} at {say_time(starts_at)}. "
+            f"The old time is released. {NOT_YET}"
+        )
 
     # ---------- everything else ----------
 
@@ -167,7 +194,16 @@ class Call:
 
     def _describe(self, row) -> str:
         at = datetime.fromisoformat(row["starts_at"])
-        return f"Number {row['id']}: {doctor_by_id(row['doctor_id']).name}, {say_date(at)} at {say_time(at)}."
+        status = {
+            "received": "waiting for the clinic to confirm",
+            "confirmed": "confirmed by the clinic",
+            "declined": "declined by the clinic, so offer another time",
+            "cancelled": "cancelled",
+        }[row["status"]]
+        return f"Number {row['id']}: {doctor_by_id(row['doctor_id']).name}, {say_date(at)} at {say_time(at)}, {status}."
+
+    def _tell_owner(self, what: str, number: int) -> None:
+        self.notify(owner_message(what, self.book.get(number)))
 
     def _note(self, topic: str, details: str, urgent: bool = False) -> None:
         phone = self.patient["phone"] if self.patient else self.caller_phone
@@ -175,8 +211,10 @@ class Call:
         self.emit({"type": "note", "topic": topic, "details": details, "urgent": urgent})
 
     def _emit_booking(self, kind: str, number: int, doctor_id: str, at: datetime, quiet: bool = False) -> None:
+        row = self.book.get(number)
         self.emit(
             {
+                "owner": row["owner"], "respond_by": say_deadline(row),
                 "type": kind, "number": number, "doctor": doctor_id, "at": at.isoformat(), "quiet": quiet,
                 "patient": self.patient["name"], "when": f"{say_date(at)} at {say_time(at)}",
             }

@@ -13,6 +13,7 @@ from livekit.plugins import google
 from clinic import config
 from clinic.book import Book, BookingError
 from clinic.call import Call
+from clinic.notify import send_in_background
 
 logger = logging.getLogger("clinic-agent")
 
@@ -37,13 +38,14 @@ How to speak
 - Read back phone numbers, dates and times before you act on them.
 
 What you do
-- Book, move or cancel appointments, answer questions about the clinic, and take messages for the staff.
+- Take requests to book or move appointments, cancel appointments, answer questions about the clinic, and take messages for the staff.
 - Before any booking work, get the phone number and date of birth and use identify. If there is no match
   and the caller is new, use register.
 - Ask which kind of visit they want: {", ".join(config.VISIT_TYPES)}. If they are unsure, use general.
   Never choose a specialist from symptoms.
-- Use find_times, offer two or three times, get a clear yes, then book.
-- An appointment exists only after book_visit says "Booked". Never say it is booked before that.
+- Use find_times, offer two or three times, get a clear yes, then use request_visit.
+- You cannot confirm an appointment. Only clinic staff can. After request_visit or move_visit, say the request is
+  received and a person will confirm it. Say "confirmed" only if list_visits says so. Never say "booked".
 
 Where you stop
 - If anything sounds like an emergency, use report_emergency at once and say the message it returns.
@@ -99,8 +101,8 @@ class Receptionist(Agent):
         return self._try(self.call.find_times, visit_type, day)
 
     @function_tool
-    async def book_visit(self, visit_type: VisitType, day: str, time: str, reason: str) -> str:
-        """Book one of the open times, after the caller has clearly said yes to it.
+    async def request_visit(self, visit_type: VisitType, day: str, time: str, reason: str) -> str:
+        """Ask the clinic for one of the open times, after the caller has clearly said yes to it.
 
         Args:
             visit_type: The kind of visit.
@@ -108,11 +110,11 @@ class Receptionist(Agent):
             time: 24 hour time such as 14:30.
             reason: A few words in the caller's own terms. No diagnosis.
         """
-        return self._try(self.call.book_visit, visit_type, day, time, reason)
+        return self._try(self.call.request_visit, visit_type, day, time, reason)
 
     @function_tool
     async def list_visits(self) -> str:
-        """List the caller's upcoming appointments with their numbers."""
+        """List the caller's requests and appointments, with their numbers and whether staff have confirmed them."""
         return self._try(self.call.list_visits)
 
     @function_tool
@@ -126,7 +128,7 @@ class Receptionist(Agent):
 
     @function_tool
     async def move_visit(self, number: int, day: str, time: str) -> str:
-        """Move an appointment to another open time with the same doctor.
+        """Ask to move an appointment to another open time with the same doctor. Staff must confirm the new time.
 
         Args:
             number: The appointment number from list_visits.
@@ -198,7 +200,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     book = Book()
     # Set by LiveKit on real phone calls. Empty on web calls, where the agent asks.
-    call = Call(book, emit, caller.attributes.get("sip.phoneNumber", ""))
+    call = Call(book, emit, caller.attributes.get("sip.phoneNumber", ""), send_in_background)
     session = AgentSession(llm=google.realtime.RealtimeModel(model=GEMINI_MODEL, voice=GEMINI_VOICE))
     watch_transcripts(session, call)
 

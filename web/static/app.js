@@ -88,12 +88,13 @@ function handle(event) {
       offered = new Set(event.slots.map((at) => key(event.doctor, at)));
       openDay(event.slots[0]);
       break;
-    case "booked":
+    case "requested":
     case "moved":
       offered.clear();
-      mine.set(key(event.doctor, event.at), { text: event.patient, gone: false });
+      mine.set(key(event.doctor, event.at), { text: `${event.patient} (waiting)`, gone: false });
       openDay(event.at);
-      addLine("step", `${event.type === "booked" ? "Booked" : "Moved to"} ${event.when}`);
+      addLine("step", `${event.type === "requested" ? "Request received for" : "Request to move to"} ${event.when}`);
+      addNote({ topic: `Request ${event.number} for ${event.owner}`, details: `${event.when}. Confirm or decline by ${event.respond_by}.` });
       break;
     case "cancelled":
       mine.set(key(event.doctor, event.at), { text: event.patient, gone: true });
@@ -140,7 +141,7 @@ function reset() {
   mine = new Map();
   offered = new Set();
   $("transcript").replaceChildren();
-  $("notes").replaceChildren(cell("li", "Messages and urgent calls appear here.", "empty"));
+  $("notes").replaceChildren(cell("li", "Requests, messages and urgent calls appear here.", "empty"));
   $("alarm").hidden = true;
   document.querySelectorAll("#samples button").forEach((b) => b.setAttribute("aria-pressed", "false"));
   return playing;

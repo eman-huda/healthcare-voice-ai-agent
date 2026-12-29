@@ -37,10 +37,10 @@ def test_emergency_interrupts_the_agent(call, events):
 
 
 async def test_rule_breaks_go_back_to_the_model_as_text(call):
-    answer = await Receptionist(call).book_visit("general", "2027-01-04", "10:00", "check-up")
+    answer = await Receptionist(call).request_visit("general", "2027-01-04", "10:00", "check-up")
     assert "Identity" in answer
 
 
-@pytest.mark.parametrize("phrase", ["Never diagnose", "report_emergency", "Monday 04 January 2027"])
+@pytest.mark.parametrize("phrase", ["Never diagnose", "report_emergency", "Only clinic staff can", "Monday 04 January 2027"])
 def test_instructions_carry_the_rules(call, phrase):
     assert phrase in Receptionist(call).instructions

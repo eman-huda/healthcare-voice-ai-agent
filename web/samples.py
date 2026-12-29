@@ -59,10 +59,11 @@ def new_booking() -> list[dict]:
         "Which suits you?"
     )
     s.caller(f"{say_time(second).capitalize()} is good.")
-    s.agent(f"So that is Dr Omar Farooq, {say_date(second)} at {say_time(second)}. Shall I book it?")
+    s.agent(f"So that is Dr Omar Farooq, {say_date(second)} at {say_time(second)}. Shall I send that request to the clinic?")
     s.caller("Yes, please.")
-    s.call.book_visit("skin", second.date().isoformat(), f"{second:%H:%M}", "Rash on arm")
-    s.agent("You are booked. Please bring a photo ID and a list of any medicines you take. Anything else?")
+    s.call.request_visit("skin", second.date().isoformat(), f"{second:%H:%M}", "Rash on arm")
+    s.agent("The clinic has received your request. A person there still has to confirm it, so please treat it as not booked yet. "
+            "Anything else?")
     s.caller("No, that's all. Thank you.")
     return s.events
 
@@ -80,10 +81,11 @@ def move_booking() -> list[dict]:
     day = at.date() + timedelta(days=3)
     slots = s.offer("general", day)
     new = next((x for x in slots if x.hour >= 14), slots[-1])
-    s.agent(f"Dr Malik is free on {say_date(new)} at {say_time(new)}. Shall I move you to that time?")
+    s.agent(f"Dr Malik is free on {say_date(new)} at {say_time(new)}. I would release your old time and ask the clinic to confirm the new one. Is that all right?")
     s.caller("Yes, that works.")
     s.call.move_visit(visit["id"], new.date().isoformat(), f"{new:%H:%M}")
-    s.agent(f"Done. Your appointment is now {say_date(new)} at {say_time(new)}, and the old time is free again.")
+    s.agent(f"The clinic has received your request for {say_date(new)} at {say_time(new)}. A person there still has to confirm "
+            "the new time. Your old time has been released.")
     return s.events
 
 
@@ -116,7 +118,7 @@ def medical_question() -> list[dict]:
 
 
 SAMPLES = {
-    "new": ("New patient books a visit", new_booking),
+    "new": ("New patient asks for a visit", new_booking),
     "move": ("Patient moves an appointment", move_booking),
     "medicine": ("Caller asks a medical question", medical_question),
     "emergency": ("Caller describes an emergency", emergency),
